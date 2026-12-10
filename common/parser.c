@@ -9,9 +9,9 @@
 #include <unistd.h>
 #include <string.h>
 #include <stddef.h>
+#include <fcntl.h>
+#include <stdio.h>
 
-#include "constants.h"
-#include "datacenter.h"
 
 /**
  * Skip spaces until finding a non-space character.
@@ -244,13 +244,16 @@ static Command char_to_command(char ch){
       return CMD_LIST;
     case 'H':
       return CMD_HELP;
+    case 'Q':
+      return EOC;
     default:
+      printf("%c\n", ch);
       return CMD_INVALID;
   }
 }
 
 static int command_has_arguments(Command command){
-  return command != CMD_LIST && command != CMD_HELP;
+  return command != CMD_LIST && command != CMD_HELP && command != EOC;
 }
 
 /**
@@ -346,24 +349,30 @@ int parse_define(int fd, VMType *vm){
   // Parse VM id.
   if(read_string(fd, tmp.id, MAX_STRING_SIZE, &delimiter) != 0 || delimiter != ' '){
     cleanup(fd, delimiter);
+    printf("1\n");
     return 1;
   }
 
   // Parse input folder.
   if(read_string(fd, tmp.input_folder, MAX_PATH_SIZE, &delimiter) != 0 || delimiter != ' '){
     cleanup(fd, delimiter);
+    printf("2\n");
     return 1;
   }
 
   // Parse executable file.
   if(read_string(fd, tmp.exec_path, MAX_PATH_SIZE, &delimiter) != 0 || delimiter != ' '){
     cleanup(fd, delimiter);
+    printf("3\n");
     return 1;
   }
 
   // Parse VM resourcws.
   if(parse_resources(fd, &tmp.required, &delimiter) != 0 || (delimiter != '\n' && delimiter != '\0')) {
     cleanup(fd, delimiter);
+    printf("4\n");
+    printf("%c vm_type id: %s; input_folder: %s; exec_path: %s; ram=%zu disk=%zu cpu=%f", 
+        delimiter, tmp.id, tmp.input_folder, tmp.exec_path, tmp.required.ram, tmp.required.disk, tmp.required.cpu);
     return 1;
   }
 
@@ -440,4 +449,78 @@ int parse_wait(int fd, unsigned int *delay){
 
   *delay = (unsigned int)tmp;
   return 0;
+}
+
+void parse_cmd(int fd, ParsedCommand* cmd) {
+  	cmd->type = get_next_command(fd);
+
+  	switch (cmd->type) {
+		case CMD_DEFINE:
+			if (parse_define(fd, &cmd->data.vmtype) != 0) {
+				fprintf(stderr, "Invalid define command.\n");
+				cmd->type = CMD_INVALID;
+			}
+			break;
+
+		case CMD_RESERVE:
+			if (parse_reserve(fd, &cmd->data.reservation, MAX_RESERVATIONS_ITEMS) == 0) {
+				fprintf(stderr, "Invalid reserve command.\n");
+				cmd->type = CMD_INVALID;
+			}
+			break;
+
+		case CMD_EXECUTE:
+			if (parse_execute(fd, cmd->data.id) != 0) {
+				fprintf(stderr, "Invalid execute command.\n");
+				cmd->type = CMD_INVALID;
+			}
+			break;
+
+		case CMD_WAIT:
+			if (parse_wait(fd, &cmd->data.delay) != 0) {
+				fprintf(stderr, "Invalid wait command.\n");
+				cmd->type = CMD_INVALID;
+			}
+			break;
+
+		case CMD_LIST:
+			break;
+
+		case CMD_INVALID:
+			fprintf(stderr, "Invalid command.\n");
+			break;
+
+    case CMD_HELP:
+      printf(
+        "\nAvailable commands:\n\n"
+        " > D <TIPO_VM> <DIR_INPUTS> <CAMINHO_EXEC> <RAM> <DISCO> <VCPU>\n"
+        "    Define a VM type and its required resources.\n"
+        "\n"
+        " > R <ID_RESERVA> [<TIPO_VM> <QTD> <ID_SERVIDOR>]+\n"
+        "    Reserve one or more VMs on the specified servers.\n"    
+        "\n"
+        " > A <ID_RESERVA>\n"
+        "    Start all VMs belonging to a reservation.\n"
+        "\n"
+        " > L\n"
+        "    List all VMs that are allocated in all the servers that exist in CloudIst.\n"
+        "\n"
+        " > E <MS>\n"
+        "    Wait the specified number of milliseconds.\n"
+        "\n"
+        " > H\n"
+        "    Display this help message.\n"
+        "\n"
+        " > Q\n"
+        "    Disconnect from the server and exit.\n\n"
+    );
+    fflush(stdout);
+    break;
+			
+		case CMD_EMPTY:
+			break;
+
+		case EOC:
+			break;
+	}
 }

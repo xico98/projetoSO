@@ -3,7 +3,8 @@
 
 #include <stddef.h>
 
-#include "datacenter.h"
+#include "constants.h"
+#include "common.h"
 
 typedef enum {
   CMD_DEFINE,
@@ -16,6 +17,19 @@ typedef enum {
   CMD_INVALID,
   EOC // End of commands
 } Command;
+
+typedef struct {
+    Command type;
+
+    union {
+        VMType vmtype;
+        Reservation reservation;
+        char id[MAX_STRING_SIZE];
+        unsigned int delay;
+    } data;
+} ParsedCommand;
+
+typedef int (*CommandHandler)(ParsedCommand *cmd, void *context);
 
 /**
  * Parses the given null-terminated string as an unsigned decimal integer.
@@ -94,5 +108,24 @@ int parse_execute(int fd, char *id);
  * @return 1 on error.
  */
 int parse_wait(int fd, unsigned int *delay);
+
+/// Prints an unsigned integer to the given file descriptor.
+/// @param fd The file descriptor to write to.
+/// @param value The value to write.
+/// @return 0 if the integer was written successfully, 1 otherwise.
+int print_uint(int fd, unsigned int value);
+
+/// Parses the commands received through the given file descriptor
+/// @param fd The file descriptor to read from.
+/// @param handler The callback function to handle each command 
+/// @param context Contains all the objects that the handler requires to process command
+/// @return 0 if the integer was written successfully, 1 otherwise.
+int parse_commands(int fd, CommandHandler handler, void * context);
+
+
+/// Parses a single command from the fd provided
+/// @param fd The file descriptor to read from.
+/// @param cmd The command parsed will be stored on this variable
+void parse_cmd(int fd, ParsedCommand* cmd);
 
 #endif // PARSER__H
