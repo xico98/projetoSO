@@ -7,12 +7,12 @@
 #include <sys/stat.h>
 #include <pthread.h>
 
-#include "parser.h"
+#include "../common/parser.h"
 #include "datacenter.h"
-#include "constants.h"
-#include "filesystem.h"
-#include "protocol.h"
-#include "io.h"
+#include "../common/constants.h"
+#include "../common/filesystem.h"
+#include "../common/protocol.h"
+#include "../common/io.h"
 
 typedef struct{
 	unsigned int client_id;

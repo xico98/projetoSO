@@ -6,5 +6,5 @@
 *.out
 
 # Executable 
-cloudIST
+cloudIST/cloudIST
 client/client

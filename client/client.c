@@ -1,6 +1,6 @@
 #include "api.h"
-#include "../parser.h"
-#include "../filesystem.h"
+#include "../common/parser.h"
+#include "../common/filesystem.h"
 
 #include <stdio.h>
 #include <stdlib.h>

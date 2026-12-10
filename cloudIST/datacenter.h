@@ -6,8 +6,8 @@
 #include <pthread.h>
 
 #include "resources.h"
-#include "constants.h"
-#include "filesystem.h"
+#include "../common/constants.h"
+#include "../common/filesystem.h"
 
 typedef struct VMType{
   char id[MAX_STRING_SIZE];        // Id of VM type. eg: "V1"

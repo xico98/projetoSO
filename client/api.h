@@ -1,7 +1,7 @@
 #ifndef API_H
 #define API_H
 
-#include "../datacenter.h"
+#include "../cloudIST/datacenter.h"
 
 /**
 * Estabelece uma sessão com o servidor CloudIST.

@@ -1,6 +1,6 @@
 #include "api.h"
-#include "../protocol.h"
-#include "../io.h"
+#include "../common/protocol.h"
+#include "../common/io.h"
 
 #include <fcntl.h>
 #include <unistd.h>
