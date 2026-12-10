@@ -242,6 +242,8 @@ static Command char_to_command(char ch){
       return CMD_WAIT;
     case 'L':
       return CMD_LIST;
+    case 'Q':
+      return CMD_QUIT;
     case 'H':
       return CMD_HELP;
     default:
@@ -250,7 +252,7 @@ static Command char_to_command(char ch){
 }
 
 static int command_has_arguments(Command command){
-  return command != CMD_LIST && command != CMD_HELP;
+  return command != CMD_LIST && command != CMD_HELP && command != CMD_QUIT;
 }
 
 /**

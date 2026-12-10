@@ -389,3 +389,53 @@ int datacenter_finished(DataCenter *dc){
   pthread_mutex_unlock(&dc->lock);
   return ret;
 }
+
+int datacenter_list_vms(DataCenter *dc, VMInfo *out, size_t max, size_t *count){
+  pthread_mutex_lock(&dc->lock);
+
+  if (!dc->configured) {
+    pthread_mutex_unlock(&dc->lock);
+    return 1;
+  }
+
+  size_t n = 0;
+  for (size_t i = 0; i < dc->num_servers; i++) {
+    Server *server = &dc->servers[i];
+
+    for (size_t j = 0; j < server->num_hosted_vms && n < max; j++) {
+      VM *vm = server->hosted_vms[j];
+      VMInfo *info = &out[n++];
+
+      memset(info, 0, sizeof(*info));
+      strncpy(info->vm_id, vm->id, MAX_VM_ID_STRING - 1);
+      if (vm->type != NULL) {
+        strncpy(info->vm_type_id, vm->type->id, MAX_STRING_SIZE - 1);
+      }
+      info->client_id = (int)vm->client_id;
+      info->server_id = server->id;
+      info->state = (char)vm->state;
+    }
+  }
+
+  *count = n;
+  pthread_mutex_unlock(&dc->lock);
+  return 0;
+}
+
+void datacenter_client_disconnect(DataCenter *dc, unsigned int client_id){
+  pthread_mutex_lock(&dc->lock);
+
+  size_t i = 0;
+  while (i < dc->num_reservations) {
+    Reservation *res = &dc->reservations[i];
+
+    if (res->client_id == client_id && res->state == RES_STATE_PENDING) {
+      // reservation_destroy shifts the next reservation into index i
+      reservation_destroy(dc, res);
+    } else {
+      i++;
+    }
+  }
+
+  pthread_mutex_unlock(&dc->lock);
+}

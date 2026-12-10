@@ -29,6 +29,7 @@ typedef struct VM {
   VMType *type;   // VM type.
   Server *server; // Server where the VM is placed.
   pid_t pid;      // PID of executable file.
+  unsigned int client_id; // Client that reserved this VM.
   VMState state;  // State of the VM.
   char dir[MAX_PATH_SIZE]; // Working directory of the VM
 } VM;
@@ -65,6 +66,7 @@ typedef struct Reservation {
 	VM *vms[MAX_RESERVATION_VMS];                   // List of VMs in this reservation.
 	size_t num_vms;                                 // Number of VMs in this reservation.
 	ReservationState state;                         // State of the reservation.
+	unsigned int client_id;                         // Client that made the reservation.
 } Reservation;
 
 typedef struct DataCenter {
@@ -171,5 +173,38 @@ void datacenter_wait(unsigned int delay_ms);
  * @return 1 on error.
  */
 int datacenter_finished(DataCenter *dc);
+
+/**
+ * Information about one VM, as sent to clients by the list operation.
+ */
+typedef struct VMInfo {
+  char vm_id[MAX_VM_ID_STRING];       // e.g. "R1_1"
+  char vm_type_id[MAX_STRING_SIZE];   // e.g. "V1"
+  int client_id;                      // Client that reserved the VM.
+  size_t server_id;                   // Server hosting the VM.
+  char state;                         // VMState stored in one byte.
+} VMInfo;
+
+/**
+ * Collects every VM hosted on the Data Center servers (running or not).
+ *
+ * @param dc Pointer to a Data Center.
+ * @param out Array where the VMs are stored.
+ * @param max Capacity of out.
+ * @param count Where the number of VMs stored is written.
+ *
+ * @return 0 on success.
+ * @return 1 on error.
+ */
+int datacenter_list_vms(DataCenter *dc, VMInfo *out, size_t max, size_t *count);
+
+/**
+ * Removes all information of a client whose session ended: reservations that
+ * are not running are destroyed; running reservations are kept.
+ *
+ * @param dc Pointer to a Data Center.
+ * @param client_id Id of the client whose session ended.
+ */
+void datacenter_client_disconnect(DataCenter *dc, unsigned int client_id);
 
 #endif // DATACENTER__H

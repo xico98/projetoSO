@@ -12,6 +12,7 @@ typedef enum {
   CMD_LIST,
   CMD_WAIT,
   CMD_HELP,
+  CMD_QUIT,
   CMD_EMPTY,
   CMD_INVALID,
   EOC // End of commands

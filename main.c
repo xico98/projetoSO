@@ -1,305 +1,512 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <dirent.h> // header POSIX
 #include <string.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
 #include <pthread.h>
 
 #include "parser.h"
 #include "datacenter.h"
 #include "constants.h"
 #include "filesystem.h"
+#include "protocol.h"
+#include "io.h"
 
 typedef struct{
-	DataCenter *dc;
-	const char *input_dir;
-	char (*conf_files)[MAX_PATH_SIZE];
-	size_t num_conf_files;
-	size_t next;
-	pthread_mutex_t next_lock;
-} WorkerArgs;
+	unsigned int client_id;
+	char req_path[MAX_PIPE_PATH];
+	char resp_path[MAX_PIPE_PATH];
+} ConnectRequest;
 
-static int compare_names(const void *a, const void *b){
-	return strcmp((const char *)a, (const char *)b);
+typedef struct{
+	ConnectRequest *requests;
+	size_t capacity;
+	size_t in;
+	size_t out;
+	size_t count;
+	size_t free_slots;
+
+	pthread_mutex_t mutex;
+	pthread_cond_t not_full;
+	pthread_cond_t not_empty;
+} RequestBuffer;
+
+/**
+ * Envia ao cliente o byte result: 0 se ret == 0 (sucesso), 1 caso contrário.
+ *
+ * @return 0 em sucesso, -1 se não conseguiu escrever (cliente desapareceu).
+ */
+static int send_result(int resp_fd, int ret){
+	char result = (ret == 0) ? 0 : 1;
+	return write_all(resp_fd, &result, sizeof(result));
 }
 
-static void process_commands(DataCenter *dc, int fd){
-	while(1){
-		if (datacenter_finished(dc) != 0) {
-      		fprintf(stderr, "Failed to reap finished VMs.\n");
-      		return;
-    	}
-		switch (get_next_command(fd)){
-			case CMD_DEFINE: {
-				VMType vmtype;
+/**
+ * Trata um pedido de define: lê os campos do pedido, define o tipo de VM
+ * e responde com o result.
+ *
+ * @return 0 se a sessão pode continuar, -1 se o cliente desapareceu.
+ */
+static int handle_define(DataCenter *dc, int req_fd, int resp_fd){
+	// id[40] | input_folder[1024] | exec_path[1024] | ram | disk | cpu
+	VMType vm;
 
-				if (parse_define(fd, &vmtype) != 0) {
-					fprintf(stderr, "Invalid define command. See H (help) for usage.\n");
-					continue;
-				}
+	if (read_all(req_fd, vm.id, MAX_STRING_SIZE) != 0 ||
+	    read_all(req_fd, vm.input_folder, MAX_PATH_SIZE) != 0 ||
+	    read_all(req_fd, vm.exec_path, MAX_PATH_SIZE) != 0 ||
+	    read_all(req_fd, &vm.required.ram, sizeof(size_t)) != 0 ||
+	    read_all(req_fd, &vm.required.disk, sizeof(size_t)) != 0 ||
+	    read_all(req_fd, &vm.required.cpu, sizeof(double)) != 0) {
+		return -1;
+	}
 
-				if(datacenter_define_VM(dc, &vmtype) != 0){
-					fprintf(stderr, "Failed to define VM.\n");
-					continue;
-				}
+	// garante que as strings terminam em '\0'
+	vm.id[MAX_STRING_SIZE - 1] = '\0';
+	vm.input_folder[MAX_PATH_SIZE - 1] = '\0';
+	vm.exec_path[MAX_PATH_SIZE - 1] = '\0';
 
-				printf("VM successfully defined!\n");
+	int ret = datacenter_define_VM(dc, &vm);
+	return send_result(resp_fd, ret);
+}
 
-				break;
-			}
 
-			case CMD_RESERVE: {
-				Reservation reservation = {0};
+/**
+ * Trata um pedido de reserve: lê os campos do pedido, faz a reserva em nome
+ * do cliente e responde com o result. Só é permitida uma reserva por sessão.
+ *
+ * @param reserved Flag da sessão: passa a 1 depois de uma reserva bem sucedida.
+ *
+ * @return 0 se a sessão pode continuar, -1 se o cliente desapareceu.
+ */
+static int handle_reserve(DataCenter *dc, int req_fd, int resp_fd,
+                          unsigned int client_id, int *reserved){
+	// reservation_id[40] | items_count | {vm_type_id[40], amount, server_id}[items_count]
+	Reservation res;
+	memset(&res, 0, sizeof(res));
 
-				size_t num_items = parse_reserve(fd, &reservation, MAX_RESERVATIONS_ITEMS);
+	if (read_all(req_fd, res.id, MAX_STRING_SIZE) != 0 ||
+	    read_all(req_fd, &res.items_count, sizeof(size_t)) != 0) {
+		return -1;
+	}
+	res.id[MAX_STRING_SIZE - 1] = '\0';
 
-				if (num_items == 0) {
-					fprintf(stderr, "Invalid reserve command. See H (help) for usage.\n");
-					continue;
-				}
+	if (res.items_count == 0 || res.items_count > MAX_RESERVATIONS_ITEMS) {
+		// formato inválido: não sabemos quantos bytes ainda vêm, termina a sessão
+		fprintf(stderr, "Invalid number of reservation items from client %u.\n", client_id);
+		return -1;
+	}
 
-				if (datacenter_reserve(dc, &reservation) != 0) {
-					fprintf(stderr, "Failed to reserve VMs.\n");
-					continue;
-				}
+	for (size_t i = 0; i < res.items_count; i++) {
+		ReservationItem *item = &res.items[i];
+		if (read_all(req_fd, item->vm_type_id, MAX_STRING_SIZE) != 0 ||
+		    read_all(req_fd, &item->amount, sizeof(size_t)) != 0 ||
+		    read_all(req_fd, &item->server_id, sizeof(size_t)) != 0) {
+			return -1;
+		}
+		item->vm_type_id[MAX_STRING_SIZE - 1] = '\0';
+	}
 
-				printf("Reservation made successfully!\n");
+	res.client_id = client_id;
 
-				break;
-			}
-
-			case CMD_EXECUTE: {
-				char id[MAX_STRING_SIZE];
-
-				if(parse_execute(fd, id) != 0){
-					fprintf(stderr, "Invalid execute command. See H (help) for usage.\n");
-					continue;
-				}
-
-				if (datacenter_execute(dc, id) != 0) {
-					fprintf(stderr, "Failed to execute reservation.\n");
-					continue;
-				}
-
-				printf("Finished reservation execution!\n");
-
-				break;
-			}
-
-			case CMD_LIST:
-				if (datacenter_list(dc) != 0) {
-					fprintf(stderr, "Failed to list VMs.\n");
-					continue;
-				}
-
-				break;
-
-			case CMD_WAIT: {
-				unsigned int delay;
-
-				if(parse_wait(fd, &delay) != 0){
-					fprintf(stderr, "Invalid wait command. See H (help) for usage.\n");
-					continue;
-				}
-
-				datacenter_wait(delay);
-				break;
-			}
-
-			case CMD_INVALID:
-				fprintf(stderr, "Invalid Command. See H (help) for usage.\n");
-				break;
-
-			case CMD_HELP:
-				printf(
-					"Spaces between arguments are allowed, but not after command end.\n"
-					"Available commands:\n"
-					" D <VM_TYPE_ID> <INPUT_FOLDER> <EXECUTABLE_PATH> <RAM_NEEDED> <DISK_NEEDED> <VCPU_NEEDED_COUNT>\n"
-					" R <RESERVATION_ID> [<VM_TYPE_ID> <COUNT> <SERVER_ID>]+\n"
-					" A <RESERVATION_ID>\n"
-					" L\n"
-					" E <DELAY_MS>\n"
-					" H\n"
-				);
-				break;
-
-			case CMD_EMPTY:
-				break;
-
-			case EOC:
-				return;
+	int ret;
+	if (*reserved) {
+		fprintf(stderr, "Client %u already made a reservation in this session.\n", client_id);
+		ret = 1;
+	} else {
+		ret = datacenter_reserve(dc, &res);
+		if (ret == 0) {
+			*reserved = 1;
 		}
 	}
 
+	return send_result(resp_fd, ret);
 }
 
-static void *worker(void *arg){
-	WorkerArgs *w = (WorkerArgs *)arg;
-	
-	while(1){
-		pthread_mutex_lock(&w->next_lock);
-		size_t i = w->next;
-		w->next++;
-		pthread_mutex_unlock(&w->next_lock);
+/**
+ * Trata um pedido de run: lê o id da reserva, executa-a e responde com o result.
+ *
+ * @return 0 se a sessão pode continuar, -1 se o cliente desapareceu.
+ */
+static int handle_run(DataCenter *dc, int req_fd, int resp_fd){
+	// reservation_id[40]
+	char id[MAX_STRING_SIZE];
 
-		if (i >= w->num_conf_files){
+	if (read_all(req_fd, id, MAX_STRING_SIZE) != 0) {
+		return -1;
+	}
+	id[MAX_STRING_SIZE - 1] = '\0';
+
+	int ret = datacenter_execute(dc, id);
+	return send_result(resp_fd, ret);
+}
+
+/**
+ * Trata um pedido de list: envia ao cliente todas as VMs alocadas nos servidores.
+ *
+ * @return 0 se a sessão pode continuar, -1 se o cliente desapareceu.
+ */
+static int handle_list(DataCenter *dc, int resp_fd){
+	// resposta: result | num_vms | {vm_id[44], vm_type_id[40], client_id, server_id, state}[num_vms]
+	size_t max = dc->num_servers * MAX_HOSTED_VMS;
+	VMInfo *vms = malloc(max * sizeof(VMInfo));
+	size_t num_vms = 0;
+
+	int ret = 1;
+	if (vms != NULL) {
+		ret = datacenter_list_vms(dc, vms, max, &num_vms);
+	}
+
+	if (ret != 0) {
+		// em erro, envia result = 1 e nenhuma VM
+		num_vms = 0;
+	}
+
+	int failed = 0;
+	if (send_result(resp_fd, ret) != 0 ||
+	    write_all(resp_fd, &num_vms, sizeof(num_vms)) != 0) {
+		failed = 1;
+	}
+
+	for (size_t i = 0; i < num_vms && !failed; i++) {
+		VMInfo *vm = &vms[i];
+		if (write_all(resp_fd, vm->vm_id, MAX_VM_ID_STRING) != 0 ||
+		    write_all(resp_fd, vm->vm_type_id, MAX_STRING_SIZE) != 0 ||
+		    write_all(resp_fd, &vm->client_id, sizeof(int)) != 0 ||
+		    write_all(resp_fd, &vm->server_id, sizeof(size_t)) != 0 ||
+		    write_all(resp_fd, &vm->state, sizeof(char)) != 0) {
+			failed = 1;
+		}
+	}
+
+	free(vms);
+	return failed ? -1 : 0;
+}
+
+/**
+ * Serve uma sessão de um cliente: abre os FIFOs do cliente, responde ao
+ * connect e trata os pedidos até ao disconnect ou até o cliente fechar os pipes.
+ */
+static void serve_session(DataCenter *dc, const char *req_path, const char *resp_path,
+                          unsigned int client_id){
+	// mesma ordem que o cliente: primeiro pedidos, depois respostas
+	int req_fd = open(req_path, O_RDONLY);
+	if (req_fd == -1) {
+		perror("open req pipe");
+		return;
+	}
+
+	int resp_fd = open(resp_path, O_WRONLY);
+	if (resp_fd == -1) {
+		perror("open resp pipe");
+		close(req_fd);
+		return;
+	}
+
+	// resposta ao connect: result | num_servers | ram | disk | cpus
+	char result = 0;
+	size_t num_servers = dc->num_servers;
+	size_t ram = dc->servers[0].total.ram;
+	size_t disk = dc->servers[0].total.disk;
+	double cpus = dc->servers[0].total.cpu;
+
+	if (write_all(resp_fd, &result, sizeof(result)) != 0 ||
+	    write_all(resp_fd, &num_servers, sizeof(num_servers)) != 0 ||
+	    write_all(resp_fd, &ram, sizeof(ram)) != 0 ||
+	    write_all(resp_fd, &disk, sizeof(disk)) != 0 ||
+	    write_all(resp_fd, &cpus, sizeof(cpus)) != 0) {
+		fprintf(stderr, "Failed to answer connect of client %u.\n", client_id);
+		close(req_fd);
+		close(resp_fd);
+		return;
+	}
+
+	printf("Client %u connected.\n", client_id);
+
+	int reserved = 0;   // só é possível fazer uma reserva por sessão
+
+	// ciclo de pedidos da sessão
+	int active = 1;
+	while (active) {
+		char op;
+		if (read_all(req_fd, &op, sizeof(op)) != 0) {
+			// EOF ou erro: o cliente fechou os pipes (ou morreu)
 			break;
 		}
 
-		char path[MAX_PATH_SIZE];
-		int n = snprintf(path, sizeof(path), "%s/%s", w->input_dir, w->conf_files[i]);
+		// recolhe as VMs que já terminaram (como na parte 1)
+		datacenter_finished(dc);
 
-		if (n < 0 || (size_t)n >= sizeof(path)){
-			fprintf(stderr, "Path too long: %s\n", w->conf_files[i]);
-			continue;
-		}
+		switch (op) {
+			case OP_DISCONNECT:
+				active = 0;
+				break;
 
-		int fd = open(path, O_RDONLY);
-		if (fd == -1){
-			fprintf(stderr, "Failed to open %s\n", path);
-			continue;
+			case OP_DEFINE:
+				if (handle_define(dc, req_fd, resp_fd) != 0) {
+					active = 0;
+				}
+				break;
+
+			case OP_RESERVE:
+				if (handle_reserve(dc, req_fd, resp_fd, client_id, &reserved) != 0) {
+					active = 0;
+				}
+				break;
+
+			case OP_RUN:
+				if (handle_run(dc, req_fd, resp_fd) != 0) {
+					active = 0;
+				}
+				break;
+
+			case OP_LIST:
+				if (handle_list(dc, resp_fd) != 0) {
+					active = 0;
+				}
+				break;
+
+			default:
+				fprintf(stderr, "Unknown op code %d from client %u.\n", op, client_id);
+				active = 0;
+				break;
 		}
-		process_commands(w->dc, fd);
-		close(fd);
+	}
+
+	// apaga as reservas do cliente que não estão em execução
+	datacenter_client_disconnect(dc, client_id);
+
+	printf("Client %u disconnected.\n", client_id);
+	close(req_fd);
+	close(resp_fd);
+}
+
+/**
+* Insere um pedido de connect no buffer (tarefa anfitriã).
+* Bloqueia enquanto já houver max_clients sessões ativas ou em espera.
+*/
+/**
+ * Insere um pedido de connect no buffer (tarefa anfitriã).
+ * Bloqueia enquanto já houver max_clients sessões ativas ou em espera.
+ */
+static void buffer_put(RequestBuffer *buf, ConnectRequest req){
+	pthread_mutex_lock(&buf->mutex);
+
+	while (buf->free_slots == 0) {
+		pthread_cond_wait(&buf->not_full, &buf->mutex);
+	}
+
+	buf->requests[buf->in] = req;
+	buf->in = (buf->in + 1) % buf->capacity;
+	buf->count++;
+	buf->free_slots--;
+
+	pthread_cond_signal(&buf->not_empty);   // acorda uma trabalhadora
+	pthread_mutex_unlock(&buf->mutex);      // liberta o mutex
+}
+
+/**
+ * Retira um pedido de connect do buffer (tarefas trabalhadoras).
+ * Bloqueia enquanto o buffer estiver vazio.
+ */
+static ConnectRequest buffer_get(RequestBuffer *buf){
+	pthread_mutex_lock(&buf->mutex);
+
+	while (buf->count == 0) {
+		pthread_cond_wait(&buf->not_empty, &buf->mutex);
+	}
+
+	ConnectRequest req = buf->requests[buf->out];
+	buf->out = (buf->out + 1) % buf->capacity;
+	buf->count--;
+
+	pthread_mutex_unlock(&buf->mutex);
+	return req;
+}
+
+/**
+ * Chamada por uma trabalhadora quando a sessão do seu cliente termina:
+ * liberta um lugar e acorda a tarefa anfitriã, se estiver bloqueada.
+ */
+static void buffer_session_ended(RequestBuffer *buf){
+	pthread_mutex_lock(&buf->mutex);
+	buf->free_slots++;
+	pthread_cond_signal(&buf->not_full);
+	pthread_mutex_unlock(&buf->mutex);
+}
+
+/**
+ * Argumentos das tarefas trabalhadoras.
+ */
+typedef struct{
+	DataCenter *dc;
+	RequestBuffer *buf;
+} WorkerArgs;
+
+/**
+ * Tarefa trabalhadora: retira pedidos de connect do buffer e serve a
+ * sessão de cada cliente, um de cada vez.
+ */
+static void *worker(void *arg){
+	WorkerArgs *w = (WorkerArgs *)arg;
+
+	while (1) {
+		ConnectRequest req = buffer_get(w->buf);
+		serve_session(w->dc, req.req_path, req.resp_path, req.client_id);
+		buffer_session_ended(w->buf);
 	}
 
 	return NULL;
-
 }
 
 int main(int argc, char **argv){
-	DataCenter dc;
-	if (datacenter_init(&dc) != 0){
+	// cloudIST <SERVERS> <RAM> <DISK> <CPU> <cores-locais> <max_clients> <FIFO_registo>
+	if (argc != 8) {
+		fprintf(stderr, "Usage: %s <servers> <ram> <disk> <cpus> <selected_cpus> <max_clients> <register_pipe>\n", argv[0]);
 		return 1;
 	}
 
-	if (argc != 8) {
-    fprintf(stderr, "Usage: %s <servers> <ram> <disk> <cpus> <selected_cpus> <dir> <max_threads>\n", argv[0]);
-    return 1;
-  }
+	DataCenter dc;
+	if (datacenter_init(&dc) != 0) {
+		return 1;
+	}
 
 	size_t servers;
 	size_t ram;
 	size_t disk;
 	double cpu;
 	size_t selected_cpus;
-	size_t max_threads;
-	const char *input_dir = argv[6];
+	size_t max_clients;
+	const char *register_path = argv[7];
 
 	if (parse_size_t_arg(argv[1], &servers) != 0 ||
-			parse_size_t_arg(argv[2], &ram) != 0 ||
-			parse_size_t_arg(argv[3], &disk) != 0 ||
-			parse_double_arg(argv[4], &cpu) != 0 ||
-			parse_size_t_arg(argv[5], &selected_cpus) != 0 ||
-			parse_size_t_arg(argv[7], &max_threads) != 0){
+	    parse_size_t_arg(argv[2], &ram) != 0 ||
+	    parse_size_t_arg(argv[3], &disk) != 0 ||
+	    parse_double_arg(argv[4], &cpu) != 0 ||
+	    parse_size_t_arg(argv[5], &selected_cpus) != 0 ||
+	    parse_size_t_arg(argv[6], &max_clients) != 0) {
 		fprintf(stderr, "Invalid command line arguments.\n");
 		return 1;
 	}
 
-	if (max_threads == 0){
-		fprintf(stderr, "MAX_THREADS must be greater than 0.\n");
+	if (max_clients == 0) {
+		fprintf(stderr, "max_clients must be greater than 0.\n");
 		return 1;
 	}
 
-	if (path_exists(input_dir) == 0){
-		fprintf(stderr, "Invalid directory.\n");
-		return 1;
-	}
-
-	
 	Resources resources = {
-    .ram = ram,
-    .disk = disk,
-    .cpu = cpu
+		.ram = ram,
+		.disk = disk,
+		.cpu = cpu
 	};
 
-	if(datacenter_configure(&dc, servers, &resources) != 0){
+	if (datacenter_configure(&dc, servers, &resources) != 0) {
 		fprintf(stderr, "Failed to configure Data Center.\n");
 		return 1;
 	}
 
 	dc.selected_cpus = selected_cpus;
 
-	// Abre a dir de input para listar os ficheiros .conf
-	DIR *dir = opendir(input_dir);
+	// se um cliente morrer, write() devolve erro (EPIPE) em vez de matar o servidor
+	signal(SIGPIPE, SIG_IGN);
 
-	if (dir == NULL){
-		fprintf(stderr, "Failed to open input directory.\n");
+	// buffer produtor-consumidor (tarefa anfitriã -> tarefas trabalhadoras)
+	RequestBuffer buf;
+	buf.requests = malloc(max_clients * sizeof(ConnectRequest));
+	if (buf.requests == NULL) {
+		fprintf(stderr, "Failed to allocate request buffer.\n");
+		datacenter_destroy(&dc);
+		return 1;
+	}
+	buf.capacity = max_clients;
+	buf.in = 0;
+	buf.out = 0;
+	buf.count = 0;
+	buf.free_slots = max_clients;
+	pthread_mutex_init(&buf.mutex, NULL);
+	pthread_cond_init(&buf.not_full, NULL);
+	pthread_cond_init(&buf.not_empty, NULL);
+
+	// cria as max_clients tarefas trabalhadoras
+	WorkerArgs wargs = { .dc = &dc, .buf = &buf };
+	for (size_t i = 0; i < max_clients; i++) {
+		pthread_t tid;
+		if (pthread_create(&tid, NULL, worker, &wargs) != 0) {
+			fprintf(stderr, "Failed to create worker thread.\n");
+			return 1;
+		}
+		pthread_detach(tid);   // as trabalhadoras correm até o servidor terminar
+	}
+
+	// cria o FIFO de registo
+	unlink(register_path);
+	if (mkfifo(register_path, 0640) == -1) {
+		perror("mkfifo register pipe");
 		datacenter_destroy(&dc);
 		return 1;
 	}
 
-	struct dirent *entry;
+	// abre para leitura (bloqueia até aparecer o primeiro cliente)
+	int register_fd = open(register_path, O_RDONLY);
+	if (register_fd == -1) {
+		perror("open register pipe");
+		unlink(register_path);
+		datacenter_destroy(&dc);
+		return 1;
+	}
 
-	char conf_files[MAX_CONF_FILES][MAX_PATH_SIZE]; // matriz
-	size_t num_conf_files = 0; // contador
+	// abre também para escrita, só para o read nunca dar EOF quando não há clientes
+	int dummy_fd = open(register_path, O_WRONLY);
+	if (dummy_fd == -1) {
+		perror("open register pipe (dummy)");
+		close(register_fd);
+		unlink(register_path);
+		datacenter_destroy(&dc);
+		return 1;
+	}
 
-	while ((entry = readdir(dir)) != NULL){
-		size_t len = strlen(entry->d_name);
+	// tarefa anfitriã: recebe pedidos de connect e mete-os no buffer
+	while (1) {
+		char op;
+		if (read_all(register_fd, &op, sizeof(op)) != 0) {
+			break;
+		}
 
-		if (len <= 5 || strcmp(entry->d_name + len - 5, ".conf") != 0){ // filtro
+		if (op != OP_CONNECT) {
+			fprintf(stderr, "Unexpected op code %d on register pipe.\n", op);
 			continue;
 		}
 
-		if (num_conf_files >= MAX_CONF_FILES){
-			fprintf(stderr, "Too many .conf files in input directory.\n");
-			closedir(dir);
-			datacenter_destroy(&dc);
-			return 1;
-		}
+		// resto do pedido: req_path[40] | resp_path[40] | client_id
+		char req_path[MAX_PIPE_PATH];
+		char resp_path[MAX_PIPE_PATH];
+		unsigned int client_id;
 
-
-		snprintf(conf_files[num_conf_files], MAX_PATH_SIZE, "%s", entry->d_name);
-		num_conf_files++;
-
-	
-	}
-
-	closedir(dir);
-
-	qsort(conf_files, num_conf_files, MAX_PATH_SIZE, compare_names);
-
-	WorkerArgs w = {
-		.dc = &dc,
-		.input_dir = input_dir,
-		.conf_files = conf_files,
-		.num_conf_files = num_conf_files,
-		.next = 0
-	};
-	
-	if (pthread_mutex_init(&w.next_lock, NULL) != 0){
-		fprintf(stderr, "Failed to initialize mutex.\n");
-		datacenter_destroy(&dc);
-		return 1;
-	}
-
-	size_t num_threads = max_threads < num_conf_files ? max_threads : num_conf_files;
-	pthread_t tids[MAX_CONF_FILES];
-	size_t created = 0;
-
-	for (size_t k = 0; k < num_threads; k++){
-		if (pthread_create(&tids[k], NULL, worker, &w) != 0){
-			fprintf(stderr, "Failed to create thread.\n");
+		if (read_all(register_fd, req_path, MAX_PIPE_PATH) != 0 ||
+		    read_all(register_fd, resp_path, MAX_PIPE_PATH) != 0 ||
+		    read_all(register_fd, &client_id, sizeof(client_id)) != 0) {
+			fprintf(stderr, "Failed to read connect request.\n");
 			break;
 		}
-		created++;
+
+		// garante que as strings terminam em '\0'
+		req_path[MAX_PIPE_PATH - 1] = '\0';
+		resp_path[MAX_PIPE_PATH - 1] = '\0';
+
+		// entrega o pedido a uma trabalhadora (bloqueia se já houver max_clients sessões)
+		ConnectRequest req;
+		memset(&req, 0, sizeof(req));
+		req.client_id = client_id;
+		memcpy(req.req_path, req_path, MAX_PIPE_PATH);
+		memcpy(req.resp_path, resp_path, MAX_PIPE_PATH);
+		buffer_put(&buf, req);
 	}
 
-	if (created == 0 && num_threads > 0){
-		fprintf(stderr, "No worker threads could be created.\n");
-		pthread_mutex_destroy(&w.next_lock);
-		datacenter_destroy(&dc);
-		return 1;
-	}
-
-	for (size_t k = 0; k < created; k++){
-		pthread_join(tids[k], NULL);
-	}
-
-	pthread_mutex_destroy(&w.next_lock);
+	close(dummy_fd);
+	close(register_fd);
+	unlink(register_path);
+	free(buf.requests);
 	datacenter_destroy(&dc);
 	return 0;
-
-	
 }

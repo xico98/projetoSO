@@ -10,10 +10,13 @@ ifneq ($(shell uname -s),Darwin) # if not MacOS
 	CFLAGS += -fmax-errors=5
 endif
 
-all: cloudIST
+all: cloudIST client/client
 
-cloudIST: main.c constants.h parser.o datacenter.o datacenter_utils.o resources.o filesystem.o
-	$(CC) $(CFLAGS) $(SLEEP) -o cloudIST main.c parser.o datacenter.o datacenter_utils.o resources.o filesystem.o -lm
+cloudIST: main.c constants.h protocol.h parser.o datacenter.o datacenter_utils.o resources.o filesystem.o io.o
+	$(CC) $(CFLAGS) $(SLEEP) -o cloudIST main.c parser.o datacenter.o datacenter_utils.o resources.o filesystem.o io.o -lm
+
+client/client: client/client.c client/api.c client/api.h protocol.h io.o parser.o filesystem.o
+	$(CC) $(CFLAGS) -o client/client client/client.c client/api.c io.o parser.o filesystem.o
 
 %.o: %.c %.h
 	$(CC) $(CFLAGS) -c ${@:.o=.c}
@@ -22,7 +25,7 @@ run: cloudIST
 	@./cloudIST
 
 clean:
-	rm -f *.o cloudIST
+	rm -f *.o cloudIST client/client
 
 format:
 	@which clang-format >/dev/null 2>&1 || echo "Please install clang-format to run this command"
