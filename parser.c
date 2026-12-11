@@ -17,7 +17,7 @@
  * Skip spaces until finding a non-space character.
  *
  * @param fd File descriptor to read from.
- * @param first Pointer where the firsy non-space character is stored.
+ * @param first Pointer where the first non-space character is stored.
  *
  * @return 0 on success.
  * @return -1 on failure.
@@ -46,7 +46,7 @@ static int skip_spaces(int fd, char *first){
  * Stops when a space or newline is found.
  *
  * @param fd File descriptor to read from.
- * @param buffer Buffer to read into.´
+ * @param buffer Buffer to read into.
  * @param max Max bytes to read.
  * @param delimiter Pointer where the terminating character is stored.
  *
@@ -363,7 +363,7 @@ int parse_define(int fd, VMType *vm){
     return 1;
   }
 
-  // Parse VM resourcws.
+  // Parse VM resources.
   if(parse_resources(fd, &tmp.required, &delimiter) != 0 || (delimiter != '\n' && delimiter != '\0')) {
     cleanup(fd, delimiter);
     return 1;
@@ -383,35 +383,58 @@ size_t parse_reserve(int fd, Reservation *reservation, size_t max_pairs){
     return 0;
   }
 
-  // Parse VM type and Number of VMs being reserved pairs.
-  tmp.items_count = 0;
-  while(tmp.items_count < max_pairs){
-    if(read_string(fd, tmp.items[tmp.items_count].vm_type_id, MAX_STRING_SIZE, &delimiter) != 0 || delimiter != ' '){
+  // lê todas as palavras do resto da linha:
+  //   [<TIMEOUT>] [<VM_TYPE_ID> <COUNT> <SERVER_ID>]+
+  // Se forem 3n+1 palavras, a primeira é o TIMEOUT; se forem 3n, não há
+  // TIMEOUT e a reserva fica sem limite (timeout = 0).
+  char tokens[1 + 3 * MAX_RESERVATIONS_ITEMS][MAX_STRING_SIZE];
+  size_t num_tokens = 0;
+
+  do {
+    if (num_tokens >= 1 + 3 * max_pairs) {   // demasiadas palavras
       cleanup(fd, delimiter);
       return 0;
     }
 
-    if(read_size_t(fd, &tmp.items[tmp.items_count].amount, &delimiter) != 0){
+    if (read_string(fd, tokens[num_tokens], MAX_STRING_SIZE, &delimiter) != 0) {
       cleanup(fd, delimiter);
       return 0;
     }
 
-    if(read_size_t(fd, &tmp.items[tmp.items_count].server_id, &delimiter) != 0){
-      cleanup(fd, delimiter);
+    // ignora uma palavra vazia (espaços antes do fim da linha)
+    if (tokens[num_tokens][0] != '\0') {
+      num_tokens++;
+    }
+  } while (delimiter == ' ');
+
+  // há TIMEOUT?
+  size_t first = 0;
+  if (num_tokens % 3 == 1) {
+    size_t timeout;
+    if (parse_size_t_arg(tokens[0], &timeout) != 0 || timeout > UINT_MAX) {
       return 0;
     }
-
-    tmp.items_count++;
-
-    // Check if pairs ended.
-    if(delimiter == '\n' || delimiter == '\0'){
-      break;
-    }
+    tmp.timeout = (unsigned int)timeout;
+    first = 1;
+  } else if (num_tokens % 3 != 0) {
+    return 0;
   }
 
-  if (tmp.items_count == max_pairs && delimiter != '\n' && delimiter != '\0') {
-    cleanup(fd, delimiter);
+  // o resto são triplos <VM_TYPE_ID> <COUNT> <SERVER_ID>
+  tmp.items_count = (num_tokens - first) / 3;
+  if (tmp.items_count == 0 || tmp.items_count > max_pairs) {
     return 0;
+  }
+
+  for (size_t i = 0; i < tmp.items_count; i++) {
+    ReservationItem *item = &tmp.items[i];
+    const size_t t = first + 3 * i;
+
+    strncpy(item->vm_type_id, tokens[t], MAX_STRING_SIZE - 1);
+    if (parse_size_t_arg(tokens[t + 1], &item->amount) != 0 ||
+        parse_size_t_arg(tokens[t + 2], &item->server_id) != 0) {
+      return 0;
+    }
   }
 
   *reservation = tmp;

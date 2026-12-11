@@ -12,13 +12,15 @@ endif
 
 all: cloudIST client/client
 
-cloudIST: main.c constants.h protocol.h parser.o datacenter.o datacenter_utils.o resources.o filesystem.o io.o
+COMMON_H = datacenter.h constants.h protocol.h resources.h
+
+cloudIST: main.c $(COMMON_H) parser.o datacenter.o datacenter_utils.o resources.o filesystem.o io.o
 	$(CC) $(CFLAGS) $(SLEEP) -o cloudIST main.c parser.o datacenter.o datacenter_utils.o resources.o filesystem.o io.o -lm
 
-client/client: client/client.c client/api.c client/api.h protocol.h io.o parser.o filesystem.o
+client/client: client/client.c client/api.c client/api.h $(COMMON_H) io.o parser.o filesystem.o
 	$(CC) $(CFLAGS) -o client/client client/client.c client/api.c io.o parser.o filesystem.o
 
-%.o: %.c %.h
+%.o: %.c %.h $(COMMON_H)
 	$(CC) $(CFLAGS) -c ${@:.o=.c}
 
 run: cloudIST

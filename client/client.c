@@ -9,6 +9,20 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
+#include <signal.h>
+#include <string.h>
+
+/**
+ * O servidor envia SIGUSR1 quando a reserva deste cliente
+ * ultrapassa o TIMEOUT e as suas VMs são terminadas.
+ * O handler só marca a flag; o resto é feito fora do handler.
+ */
+static volatile sig_atomic_t timeout_signal = 0;
+
+static void sigusr1_handler(int sig){
+    (void)sig;
+    timeout_signal = 1;
+}
 
 /**
  * Converte um caminho relativo em absoluto (o servidor pode estar a correr
@@ -27,6 +41,11 @@ static void make_absolute(char *path, size_t size){
  */
 static void process_commands(int fd){
     while (1) {
+        // recebemos SIGUSR1: paramos de processar comandos
+        if (timeout_signal) {
+            return;
+        }
+
         switch (get_next_command(fd)) {
             case CMD_DEFINE: {
                 VMType vmtype;
@@ -108,7 +127,7 @@ static void process_commands(int fd){
                     "Spaces between arguments are allowed, but not after command end.\n"
                     "Available commands:\n"
                     " D <VM_TYPE_ID> <INPUT_FOLDER> <EXECUTABLE_PATH> <RAM_NEEDED> <DISK_NEEDED> <VCPU_NEEDED_COUNT>\n"
-                    " R <RESERVATION_ID> [<VM_TYPE_ID> <COUNT> <SERVER_ID>]+\n"
+                    " R <RESERVATION_ID> [<TIMEOUT>] [<VM_TYPE_ID> <COUNT> <SERVER_ID>]+\n"
                     " A <RESERVATION_ID>\n"
                     " L\n"
                     " E <DELAY_MS>\n"
@@ -158,6 +177,19 @@ int main(int argc, char **argv){
         }
     }
 
+    // instala o handler do SIGUSR1 antes de ligar (o servidor fica com o nosso PID).
+    // sa_flags = 0 (sem SA_RESTART): um read() ou nanosleep() bloqueado é
+    // interrompido pelo sinal, para o cliente reagir logo.
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigusr1_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (sigaction(SIGUSR1, &sa, NULL) == -1) {
+        perror("sigaction");
+        return 1;
+    }
+
     if (cloudIst_connect(argv[2], argv[3], argv[4], client_id) != 0) {
         fprintf(stderr, "Failed to connect to the server.\n");
         if (input_fd != STDIN_FILENO) close(input_fd);
@@ -167,6 +199,11 @@ int main(int argc, char **argv){
     process_commands(input_fd);
 
     if (input_fd != STDIN_FILENO) close(input_fd);
+
+    if (timeout_signal) {
+        fprintf(stderr, "Error: the reservation exceeded its TIMEOUT and its VMs "
+                        "were terminated by the server. Disconnecting.\n");
+    }
 
     if (cloudIst_disconnect() != 0) {
         fprintf(stderr, "Failed to disconnect.\n");

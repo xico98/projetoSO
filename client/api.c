@@ -38,8 +38,8 @@ int cloudIst_connect(char const *req_pipe_path, char const *resp_pipe_path, char
         return 1;
     }
 
-    // monta a mensagem: OP_CODE | req_path | resp_path | client_id
-    char msg[1 + MAX_PIPE_PATH + MAX_PIPE_PATH + sizeof(unsigned int)];
+    // monta a mensagem: OP_CODE | req_path | resp_path | client_id | client_pid
+    char msg[1 + MAX_PIPE_PATH + MAX_PIPE_PATH + sizeof(unsigned int) + sizeof(int)];
     memset(msg, 0, sizeof(msg));   // tudo a zeros (os '\0' de preenchimento)
     size_t pos = 0;
 
@@ -54,6 +54,10 @@ int cloudIst_connect(char const *req_pipe_path, char const *resp_pipe_path, char
 
     memcpy(msg + pos, &client_id, sizeof(client_id));  // (unsigned int) client_id
     pos += sizeof(client_id);
+
+    int client_pid = (int)getpid();
+    memcpy(msg + pos, &client_pid, sizeof(client_pid)); // (int) client_pid
+    pos += sizeof(client_pid);
 
     // abre o FIFO de registo do servidor, só para escrita
     int server_fd = open(server_pipe_path, O_WRONLY);
@@ -85,8 +89,8 @@ int cloudIst_connect(char const *req_pipe_path, char const *resp_pipe_path, char
     }
 
     resp_fd = open(resp_path, O_RDONLY);
-    if (resp_fd == -1) {
-        perror("open resp pipe");  // abre o FIFO de respostas
+    if (resp_fd == -1) {   // abre o FIFO de respostas
+        perror("open resp pipe");  
         close(req_fd);
         unlink(req_path);
         unlink(resp_path);
@@ -200,9 +204,10 @@ int cloudIst_define(VMType vm_type){
 }
 
 int cloudIst_reserve(Reservation reservation){
-    // OP_CODE | reservation_id[40] | items_count | {vm_type_id[40], amount, server_id}[items_count]
+    // OP_CODE | reservation_id[40] | items_count | {vm_type_id[40], amount, server_id}[items_count] | timeout
     char msg[1 + MAX_STRING_SIZE + sizeof(size_t)
-             + MAX_RESERVATIONS_ITEMS * (MAX_STRING_SIZE + sizeof(size_t) + sizeof(size_t))];
+             + MAX_RESERVATIONS_ITEMS * (MAX_STRING_SIZE + sizeof(size_t) + sizeof(size_t))
+             + sizeof(unsigned int)];   // + timeout
     memset(msg, 0, sizeof(msg));
     size_t pos = 0;
 
@@ -232,6 +237,10 @@ int cloudIst_reserve(Reservation reservation){
         memcpy(msg + pos, &item->server_id, sizeof(size_t));
         pos += sizeof(size_t);
     }
+
+    // duração máxima da reserva, em segundos (0 = sem limite)
+    memcpy(msg + pos, &reservation.timeout, sizeof(unsigned int));   // (unsigned int) timeout
+    pos += sizeof(unsigned int);
 
     if (write_all(req_fd, msg, pos) == -1) {
         perror("write reserve");

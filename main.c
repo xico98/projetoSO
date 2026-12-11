@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#include <sys/time.h>
 
 #include "parser.h"
 #include "datacenter.h"
@@ -18,6 +19,7 @@ typedef struct{
 	unsigned int client_id;
 	char req_path[MAX_PIPE_PATH];
 	char resp_path[MAX_PIPE_PATH];
+	pid_t client_pid;
 } ConnectRequest;
 
 typedef struct{
@@ -81,8 +83,8 @@ static int handle_define(DataCenter *dc, int req_fd, int resp_fd){
  * @return 0 se a sessão pode continuar, -1 se o cliente desapareceu.
  */
 static int handle_reserve(DataCenter *dc, int req_fd, int resp_fd,
-                          unsigned int client_id, int *reserved){
-	// reservation_id[40] | items_count | {vm_type_id[40], amount, server_id}[items_count]
+                          unsigned int client_id, pid_t client_pid, int *reserved){
+	// reservation_id[40] | items_count | {vm_type_id[40], amount, server_id}[items_count] | timeout
 	Reservation res;
 	memset(&res, 0, sizeof(res));
 
@@ -108,7 +110,14 @@ static int handle_reserve(DataCenter *dc, int req_fd, int resp_fd,
 		item->vm_type_id[MAX_STRING_SIZE - 1] = '\0';
 	}
 
+	// o timeout vem no fim da mensagem
+	if (read_all(req_fd, &res.timeout, sizeof(res.timeout)) != 0) {
+		return -1;
+	}
+
 	res.client_id = client_id;
+	res.client_pid = client_pid;      // para lhe enviar o SIGUSR1 se a reserva exceder o timeout
+	res.client_connected = 1;
 
 	int ret;
 	if (*reserved) {
@@ -189,7 +198,7 @@ static int handle_list(DataCenter *dc, int resp_fd){
  * connect e trata os pedidos até ao disconnect ou até o cliente fechar os pipes.
  */
 static void serve_session(DataCenter *dc, const char *req_path, const char *resp_path,
-                          unsigned int client_id){
+                          unsigned int client_id, pid_t client_pid){
 	// mesma ordem que o cliente: primeiro pedidos, depois respostas
 	int req_fd = open(req_path, O_RDONLY);
 	if (req_fd == -1) {
@@ -235,9 +244,6 @@ static void serve_session(DataCenter *dc, const char *req_path, const char *resp
 			break;
 		}
 
-		// recolhe as VMs que já terminaram (como na parte 1)
-		datacenter_finished(dc);
-
 		switch (op) {
 			case OP_DISCONNECT:
 				active = 0;
@@ -250,7 +256,7 @@ static void serve_session(DataCenter *dc, const char *req_path, const char *resp
 				break;
 
 			case OP_RESERVE:
-				if (handle_reserve(dc, req_fd, resp_fd, client_id, &reserved) != 0) {
+				if (handle_reserve(dc, req_fd, resp_fd, client_id, client_pid, &reserved) != 0) {
 					active = 0;
 				}
 				break;
@@ -282,10 +288,6 @@ static void serve_session(DataCenter *dc, const char *req_path, const char *resp
 	close(resp_fd);
 }
 
-/**
-* Insere um pedido de connect no buffer (tarefa anfitriã).
-* Bloqueia enquanto já houver max_clients sessões ativas ou em espera.
-*/
 /**
  * Insere um pedido de connect no buffer (tarefa anfitriã).
  * Bloqueia enquanto já houver max_clients sessões ativas ou em espera.
@@ -336,6 +338,94 @@ static void buffer_session_ended(RequestBuffer *buf){
 	pthread_mutex_unlock(&buf->mutex);
 }
 
+/* ---------------- Duração máxima das reservas ---------------- */
+
+#define TIMER_INTERVAL_MS 100   // de quanto em quanto tempo é gerado um SIGALRM
+
+// posto a 1 pelo signal handler; volatile sig_atomic_t é o tipo seguro para isto
+static volatile sig_atomic_t alarm_received = 0;
+
+/**
+ * Signal handler do SIGALRM. Só usa operações async-signal-safe:
+ * marca que o alarme chegou; o trabalho é feito pela tarefa monitor.
+ */
+static void alarm_handler(int sig){
+	(void)sig;
+	alarm_received = 1;
+}
+
+/**
+ * Tarefa monitor: é a única que desbloqueia o SIGALRM (durante o sigsuspend),
+ * por isso o handler corre sempre nesta tarefa. A cada alarme recolhe as VMs
+ * que já terminaram.
+ */
+static void *timeout_monitor(void *arg){
+	DataCenter *dc = (DataCenter *)arg;
+
+	// máscara usada durante a espera: a atual, mas com o SIGALRM desbloqueado
+	sigset_t wait_mask;
+	pthread_sigmask(SIG_BLOCK, NULL, &wait_mask);
+	sigdelset(&wait_mask, SIGALRM);
+
+	while (1) {
+		sigsuspend(&wait_mask);   // dorme até chegar um sinal (o SIGALRM)
+
+		if (alarm_received) {
+			alarm_received = 0;
+			datacenter_check_timeouts(dc);   // timeouts + recolhe as VMs que terminaram
+		}
+	}
+
+	return NULL;
+}
+
+/**
+ * Prepara o SIGALRM: bloqueia-o nesta tarefa (as tarefas criadas a seguir
+ * herdam a máscara), instala o handler, lança a tarefa monitor e arma um
+ * temporizador periódico.
+ *
+ * @return 0 em sucesso, 1 em erro.
+ */
+static int start_timeout_monitor(DataCenter *dc){
+	// 1. bloqueia o SIGALRM (todas as tarefas criadas depois herdam isto)
+	sigset_t alarm_set;
+	sigemptyset(&alarm_set);
+	sigaddset(&alarm_set, SIGALRM);
+	if (pthread_sigmask(SIG_BLOCK, &alarm_set, NULL) != 0) {
+		return 1;
+	}
+
+	// 2. instala o signal handler
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = alarm_handler;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESTART;
+	if (sigaction(SIGALRM, &sa, NULL) == -1) {
+		perror("sigaction SIGALRM");
+		return 1;
+	}
+
+	// 3. lança a tarefa monitor
+	pthread_t tid;
+	if (pthread_create(&tid, NULL, timeout_monitor, dc) != 0) {
+		return 1;
+	}
+	pthread_detach(tid);
+
+	// 4. temporizador: um SIGALRM a cada TIMER_INTERVAL_MS
+	struct itimerval timer;
+	timer.it_interval.tv_sec = 0;
+	timer.it_interval.tv_usec = TIMER_INTERVAL_MS * 1000;
+	timer.it_value = timer.it_interval;   // primeiro alarme ao fim do mesmo intervalo
+	if (setitimer(ITIMER_REAL, &timer, NULL) == -1) {
+		perror("setitimer");
+		return 1;
+	}
+
+	return 0;
+}
+
 /**
  * Argumentos das tarefas trabalhadoras.
  */
@@ -353,7 +443,7 @@ static void *worker(void *arg){
 
 	while (1) {
 		ConnectRequest req = buffer_get(w->buf);
-		serve_session(w->dc, req.req_path, req.resp_path, req.client_id);
+		serve_session(w->dc, req.req_path, req.resp_path, req.client_id, req.client_pid);
 		buffer_session_ended(w->buf);
 	}
 
@@ -410,6 +500,14 @@ int main(int argc, char **argv){
 
 	// se um cliente morrer, write() devolve erro (EPIPE) em vez de matar o servidor
 	signal(SIGPIPE, SIG_IGN);
+
+	// tarefa monitor + SIGALRM periódico. Tem de ser ANTES de criar
+	// as trabalhadoras, para que todas herdem o SIGALRM bloqueado.
+	if (start_timeout_monitor(&dc) != 0) {
+		fprintf(stderr, "Failed to start timeout monitor.\n");
+		datacenter_destroy(&dc);
+		return 1;
+	}
 
 	// buffer produtor-consumidor (tarefa anfitriã -> tarefas trabalhadoras)
 	RequestBuffer buf;
@@ -478,14 +576,16 @@ int main(int argc, char **argv){
 			continue;
 		}
 
-		// resto do pedido: req_path[40] | resp_path[40] | client_id
+		// resto do pedido: req_path[40] | resp_path[40] | client_id | client_pid
 		char req_path[MAX_PIPE_PATH];
 		char resp_path[MAX_PIPE_PATH];
 		unsigned int client_id;
+		int client_pid;
 
 		if (read_all(register_fd, req_path, MAX_PIPE_PATH) != 0 ||
 		    read_all(register_fd, resp_path, MAX_PIPE_PATH) != 0 ||
-		    read_all(register_fd, &client_id, sizeof(client_id)) != 0) {
+		    read_all(register_fd, &client_id, sizeof(client_id)) != 0 ||
+		    read_all(register_fd, &client_pid, sizeof(client_pid)) != 0) {
 			fprintf(stderr, "Failed to read connect request.\n");
 			break;
 		}
@@ -498,6 +598,7 @@ int main(int argc, char **argv){
 		ConnectRequest req;
 		memset(&req, 0, sizeof(req));
 		req.client_id = client_id;
+		req.client_pid = (pid_t)client_pid;
 		memcpy(req.req_path, req_path, MAX_PIPE_PATH);
 		memcpy(req.resp_path, resp_path, MAX_PIPE_PATH);
 		buffer_put(&buf, req);

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <sys/types.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "resources.h"
 #include "constants.h"
@@ -67,6 +68,15 @@ typedef struct Reservation {
 	size_t num_vms;                                 // Number of VMs in this reservation.
 	ReservationState state;                         // State of the reservation.
 	unsigned int client_id;                         // Client that made the reservation.
+
+	// duração máxima da reserva
+	unsigned int timeout;                           // Máximo de segundos a executar (0 = sem limite).
+	pid_t client_pid;                               // PID do cliente, para lhe enviar o SIGUSR1.
+	int client_connected;                           // 1 enquanto a sessão do cliente estiver ativa.
+	struct timespec start_time;                     // Quando a reserva começou a executar (comando A).
+	int term_sent;                                  // 1 depois de enviado o SIGTERM às VMs.
+	struct timespec term_time;                      // Quando foi enviado o SIGTERM.
+	int kill_sent;                                  // 1 depois de enviado o SIGKILL às VMs.
 } Reservation;
 
 typedef struct DataCenter {
@@ -206,5 +216,16 @@ int datacenter_list_vms(DataCenter *dc, VMInfo *out, size_t max, size_t *count);
  * @param client_id Id of the client whose session ended.
  */
 void datacenter_client_disconnect(DataCenter *dc, unsigned int client_id);
+
+/**
+ * Garante a duração máxima das reservas em execução.
+ * Envia SIGTERM às VMs das reservas cujo TIMEOUT foi ultrapassado, SIGKILL se
+ * 2 segundos depois ainda não tiverem terminado, recolhe as VMs que terminaram
+ * e envia SIGUSR1 ao cliente de uma reserva terminada por timeout.
+ * Chamada periodicamente pela tarefa monitor (SIGALRM).
+ *
+ * @param dc Pointer to a Data Center.
+ */
+void datacenter_check_timeouts(DataCenter *dc);
 
 #endif // DATACENTER__H

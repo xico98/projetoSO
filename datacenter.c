@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 int datacenter_init(DataCenter *dc) {
   dc->servers = NULL;
@@ -202,6 +203,7 @@ static int datacenter_execute_unlocked(DataCenter *dc, const char *reservation_i
   if (spawn_all_vms(dc, res) != 0) return 1;
 
   res->state = RES_STATE_RUNNING;
+  clock_gettime(CLOCK_MONOTONIC, &res->start_time);   // o TIMEOUT conta a partir daqui
 
   return 0;
 }
@@ -370,9 +372,23 @@ static int datacenter_finished_unlocked(DataCenter *dc) {
         all_terminated = 0;
         break;
       }
+
+      // o cpulimit pode terminar com o SIGTERM sem que o programa
+      // da VM termine (se o ignorar). Nesse caso a VM só acabou quando o seu
+      // grupo de processos deixar de existir (kill com sinal 0 só verifica).
+      if (res->term_sent && kill(-res->vms[j]->pid, 0) == 0) {
+        all_terminated = 0;
+        break;
+      }
     }
 
     if (all_terminated) {
+      // reserva terminada por timeout -> avisa o cliente
+      // (só se ainda estiver ligado; senão o PID pode já ser de outro processo)
+      // (client_pid > 0: kill(0, ...) enviaria o sinal a todo o grupo do servidor!)
+      if (res->term_sent && res->client_connected && res->client_pid > 0) {
+        kill(res->client_pid, SIGUSR1);
+      }
       reservation_destroy(dc, res);
       // The next reservation has shifted into index i.
     } else {
@@ -433,9 +449,77 @@ void datacenter_client_disconnect(DataCenter *dc, unsigned int client_id){
       // reservation_destroy shifts the next reservation into index i
       reservation_destroy(dc, res);
     } else {
+      if (res->client_id == client_id) {
+        // a reserva em execução continua, mas o cliente já não
+        // está ligado, por isso não lhe vamos enviar o SIGUSR1
+        res->client_connected = 0;
+      }
       i++;
     }
   }
+
+  pthread_mutex_unlock(&dc->lock);
+}
+
+/* ---------------- Duração máxima das reservas ---------------- */
+
+/**
+ * Devolve o tempo decorrido entre dois instantes, em segundos.
+ */
+static double elapsed_seconds(const struct timespec *from, const struct timespec *to){
+  return (double)(to->tv_sec - from->tv_sec) +
+         (double)(to->tv_nsec - from->tv_nsec) / 1e9;
+}
+
+/**
+ * Envia um sinal ao grupo de processos de cada VM da reserva. Cada VM corre no
+ * seu próprio grupo (ver spawn_vm_child), por isso kill(-pid) chega ao cpulimit
+ * e ao programa que ele lançou, mesmo que o cpulimit já tenha terminado.
+ */
+static void signal_reservation_vms(Reservation *res, int sig){
+  for (size_t i = 0; i < res->num_vms; i++) {
+    VM *vm = res->vms[i];
+    if (vm->pid > 0) {   // pid <= 0 enviaria o sinal a outros processos!
+      kill(-vm->pid, sig);
+    }
+  }
+}
+
+void datacenter_check_timeouts(DataCenter *dc){
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+
+  pthread_mutex_lock(&dc->lock);
+
+  for (size_t i = 0; i < dc->num_reservations; i++) {
+    Reservation *res = &dc->reservations[i];
+
+    // só interessam reservas em execução e com TIMEOUT
+    if (res->state != RES_STATE_RUNNING || res->timeout == 0) {
+      continue;
+    }
+
+    if (!res->term_sent &&
+        elapsed_seconds(&res->start_time, &now) >= (double)res->timeout) {
+      // 1. TIMEOUT ultrapassado: pede às VMs para terminarem
+      fprintf(stderr, "Reservation %s exceeded its timeout (%us): sending SIGTERM.\n",
+              res->id, res->timeout);
+      signal_reservation_vms(res, SIGTERM);
+      res->term_sent = 1;
+      res->term_time = now;
+
+    } else if (res->term_sent && !res->kill_sent &&
+               elapsed_seconds(&res->term_time, &now) >= 2.0) {
+      // 2. não terminaram em 2 segundos: termina-as à força
+      fprintf(stderr, "Reservation %s did not stop within 2s: sending SIGKILL.\n", res->id);
+      signal_reservation_vms(res, SIGKILL);
+      res->kill_sent = 1;
+    }
+  }
+
+  // 3. recolhe as VMs que terminaram; quando todas as VMs de uma reserva
+  //    terminada por timeout morrerem, envia o SIGUSR1 ao cliente
+  datacenter_finished_unlocked(dc);
 
   pthread_mutex_unlock(&dc->lock);
 }

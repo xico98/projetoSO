@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
+#include <signal.h>
 #include <math.h>
 
 VMType *VMType_exists(DataCenter *dc, const char* type_id){
@@ -297,6 +298,22 @@ void spawn_vm_child(VM *vm, double total_dc_cpu, size_t selected_cpus) {
 
 	// Child process
 	if (pid == 0) {
+		// a VM fica num grupo de processos próprio, para que
+		// kill(-pid, ...) chegue ao cpulimit E ao programa que ele lança.
+		setpgid(0, 0);
+
+		// O servidor bloqueia o SIGALRM e ignora o SIGPIPE; estas definições
+		// passariam para a VM através do exec, por isso são repostas aqui.
+		// (sigprocmask e sigaction são seguras depois do fork num programa com threads)
+		sigset_t empty;
+		sigemptyset(&empty);
+		sigprocmask(SIG_SETMASK, &empty, NULL);
+
+		struct sigaction dfl;
+		memset(&dfl, 0, sizeof(dfl));
+		dfl.sa_handler = SIG_DFL;
+		sigaction(SIGPIPE, &dfl, NULL);
+
 		if (setrlimit(RLIMIT_AS, &ram_lim) != 0)
 			child_fail("setrlimit RLIMIT_AS failed\n", 1);
 
@@ -311,6 +328,10 @@ void spawn_vm_child(VM *vm, double total_dc_cpu, size_t selected_cpus) {
 	}
 
 	// Parent process
+	// O pai também cria o grupo: assim existe de certeza quando o pai continuar,
+	// mesmo que o filho ainda não tenha chegado ao seu setpgid (evita uma corrida).
+	setpgid(pid, pid);
+
 	vm->pid = pid;
 	vm->state = VM_STATE_RUNNING;
 }
